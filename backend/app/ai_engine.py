@@ -483,7 +483,17 @@ def generate_reason(text: str, category: str, severity: str, sentiment: float, p
 # ══════════════════════════════════════════════════════════
 
 def full_analysis(text: str, policies: list = None) -> dict:
-    """Run the complete analysis pipeline."""
+    """Run the complete analysis pipeline. Uses LLM if available, falls back to keyword engine."""
+    # ── Try LLM-powered analysis first ──
+    try:
+        from app.llm_engine import llm_analysis
+        llm_result = llm_analysis(text, policies)
+        if llm_result:
+            return llm_result
+    except Exception:
+        pass  # Fall through to keyword engine
+
+    # ── Fallback: keyword-based analysis ──
     # Step 1: Classify
     category, confidence = classify_text(text)
 
@@ -525,3 +535,4 @@ def full_analysis(text: str, policies: list = None) -> dict:
         "confidence": confidence,
         "reason": reason,
     }
+
