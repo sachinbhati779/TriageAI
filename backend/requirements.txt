@@ -9,3 +9,6 @@ pydantic>=2.0
 PyPDF2==3.0.1
 textblob==0.17.1
 bcrypt==4.1.2
+pytest>=7.0
+pytest-asyncio>=0.23.0
+httpx>=0.25.0

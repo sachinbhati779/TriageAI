@@ -1,6 +1,6 @@
 """Audit Log router — query rule override history with pagination."""
 from datetime import datetime, timezone
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, and_
 from pydantic import BaseModel, ConfigDict
@@ -40,6 +40,7 @@ class PaginatedAuditResponse(BaseModel):
 @router.get("/audit-log", response_model=PaginatedAuditResponse)
 async def get_audit_logs(
     ticket_id: Optional[int] = Query(None, description="Filter by ticket ID"),
+    rule_id: Optional[int] = Query(None, description="Filter by policy rule ID"),
     from_date: Optional[str] = Query(None, description="Start date (YYYY-MM-DD)"),
     to_date: Optional[str] = Query(None, description="End date (YYYY-MM-DD)"),
     page: int = Query(1, ge=1, description="Page number"),
@@ -50,6 +51,7 @@ async def get_audit_logs(
     Retrieve rule override audit logs with filtering and pagination.
 
     - **ticket_id**: Filter logs for a specific ticket
+    - **rule_id**: Filter logs for a specific policy rule
     - **from_date**: Start date filter (YYYY-MM-DD)
     - **to_date**: End date filter (YYYY-MM-DD)
     - **page**: Page number (1-indexed)
@@ -60,12 +62,18 @@ async def get_audit_logs(
     if ticket_id is not None:
         conditions.append(RuleAuditLog.ticket_id == ticket_id)
 
+    if rule_id is not None:
+        conditions.append(RuleAuditLog.rule_id == rule_id)
+
     if from_date:
         try:
             start = datetime.strptime(from_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
             conditions.append(RuleAuditLog.triggered_at >= start)
         except ValueError:
-            pass
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid from_date format: '{from_date}'. Expected YYYY-MM-DD.",
+            )
 
     if to_date:
         try:
@@ -74,7 +82,10 @@ async def get_audit_logs(
             )
             conditions.append(RuleAuditLog.triggered_at <= end)
         except ValueError:
-            pass
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid to_date format: '{to_date}'. Expected YYYY-MM-DD.",
+            )
 
     # Count total matching records
     count_query = select(func.count(RuleAuditLog.id))
