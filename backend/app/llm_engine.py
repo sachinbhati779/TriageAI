@@ -11,25 +11,44 @@ logger = logging.getLogger(__name__)
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3:1.7b")
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 
-SYSTEM_PROMPT = """You are a customer complaint triage agent. Analyze the message and return ONLY a JSON object:
-{"category":"Problem|Query|Request|Improvement|Praise|Spam","severity":"Sev-1|Sev-2|Sev-3","sentiment_score":-1.0 to 1.0,"sentiment":"negative|neutral|positive","routed_to":"department","confidence":0.0-1.0,"reason":"1 sentence"}
+SYSTEM_PROMPT = """You are a customer complaint triage classifier. Given a customer message, output ONLY a JSON object.
 
-Sev-1: fraud/hacking/safety/legal/urgent. Sev-2: billing/wrong item/delays/technical. Sev-3: queries/feedback/praise.
-Route: finance→Finance, shipping→Logistics, tech→Technical Support, fraud→Security & Compliance, HR→HR & Compliance, safety→Safety Dept, problems→Support Team, queries→Customer Support / FAQ, requests→Operations Team, suggestions→Product Team, praise→CX Analytics, spam→Ignore.
+CATEGORIES (pick ONE):
+- "Problem" = something is broken, not working, error, crashed, poor experience, negative complaint
+- "Query" = asking a question, seeking information, tracking, how-to
+- "Request" = wants an action: refund, cancel, return, replace, exchange, fix
+- "Improvement" = feature suggestion, idea, "you should add", "would be nice"
+- "Praise" = positive feedback, thank you, great service, love it
+- "Spam" = irrelevant, ads, gibberish
 
-Output ONLY JSON, nothing else."""
+SEVERITY:
+- "Sev-1" = fraud, hacking, safety risk, legal threat, data breach, urgent/critical
+- "Sev-2" = billing error, wrong item, broken product, delayed delivery, app crash, technical issue
+- "Sev-3" = general question, suggestion, praise, low-priority feedback
+
+ROUTING: Finance Department, Logistics Department, Technical Support, Security & Compliance, HR & Compliance, Safety Department, Support Team, Customer Support / FAQ, Operations Team, Product Team, CX Analytics, Ignore
+
+EXAMPLES:
+"website is not working" → {"category":"Problem","severity":"Sev-2","sentiment_score":-0.6,"sentiment":"negative","routed_to":"Technical Support","confidence":0.9,"reason":"Customer reports website outage"}
+"how do I track my order" → {"category":"Query","severity":"Sev-3","sentiment_score":0.0,"sentiment":"neutral","routed_to":"Customer Support / FAQ","confidence":0.95,"reason":"Customer asking for order tracking info"}
+"I want a refund" → {"category":"Request","severity":"Sev-2","sentiment_score":-0.3,"sentiment":"negative","routed_to":"Finance Department","confidence":0.9,"reason":"Customer requesting a refund"}
+"add dark mode" → {"category":"Improvement","severity":"Sev-3","sentiment_score":0.2,"sentiment":"positive","routed_to":"Product Team","confidence":0.9,"reason":"Feature suggestion for dark mode"}
+"great service thank you" → {"category":"Praise","severity":"Sev-3","sentiment_score":0.8,"sentiment":"positive","routed_to":"CX Analytics","confidence":0.95,"reason":"Positive customer feedback"}
+"account hacked urgent" → {"category":"Problem","severity":"Sev-1","sentiment_score":-0.9,"sentiment":"negative","routed_to":"Security & Compliance","confidence":0.95,"reason":"Critical security incident"}
+
+Output ONLY the JSON object. No explanation, no markdown."""
 
 
 def _build_prompt(text: str, policies: Optional[list] = None) -> str:
-    """Build a concise analysis prompt."""
-    prompt = f'/no_think\nClassify: "{text}"'
+    """Build the analysis prompt."""
+    prompt = f'/no_think\nClassify this message: "{text}"'
 
     if policies:
         rules = "; ".join(
             f"IF {p.get('rule_condition', '')} THEN {p.get('rule_action', '')}"
-            for p in policies[:5]  # limit to top 5 policies for speed
+            for p in policies[:5]
         )
-        prompt += f"\nRules: {rules}"
+        prompt += f"\nPolicy rules: {rules}"
 
     prompt += "\nJSON:"
     return prompt
@@ -46,15 +65,35 @@ def _parse_llm_response(response_text: str) -> Optional[dict]:
     # Strip <think>...</think> blocks
     cleaned = re.sub(r'<think>.*?</think>', '', cleaned, flags=re.DOTALL).strip()
 
-    # Extract JSON object
-    json_match = re.search(r'\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}', cleaned, re.DOTALL)
-    if json_match:
-        cleaned = json_match.group()
-
+    # Try direct parse first
+    data = None
     try:
         data = json.loads(cleaned)
     except json.JSONDecodeError:
-        logger.warning("LLM returned invalid JSON: %s", response_text[:200])
+        pass
+
+    # Try to extract JSON object from mixed text
+    if data is None:
+        json_match = re.search(r'\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}', cleaned, re.DOTALL)
+        if json_match:
+            try:
+                data = json.loads(json_match.group())
+            except json.JSONDecodeError:
+                pass
+
+    # Handle truncated JSON — try to close it
+    if data is None and "{" in cleaned:
+        fragment = cleaned[cleaned.index("{"):]
+        # Add missing closing quote and brace
+        for suffix in ['"}', '"}', '" }', '"}']:
+            try:
+                data = json.loads(fragment + suffix)
+                break
+            except json.JSONDecodeError:
+                continue
+
+    if data is None:
+        logger.warning("LLM returned unparseable response: %s", response_text[:300])
         return None
 
     required = ["category", "severity", "sentiment_score", "routed_to", "confidence", "reason"]
@@ -99,7 +138,6 @@ def warmup_model() -> None:
 def llm_analysis(text: str, policies: Optional[list] = None) -> Optional[dict]:
     """
     Run LLM analysis using local Ollama (Qwen3).
-    Optimized: disabled thinking, compact prompt, model kept warm.
     Returns structured dict or None on failure.
     """
     try:
@@ -115,10 +153,10 @@ def llm_analysis(text: str, policies: Optional[list] = None) -> Optional[dict]:
             ],
             options={
                 "temperature": 0.1,
-                "num_predict": 250,    # reduced — JSON is compact
-                "num_ctx": 1024,       # smaller context window for speed
+                "num_predict": 300,
+                "num_ctx": 2048,
             },
-            keep_alive="10m",          # keep model loaded for 10 min
+            keep_alive="10m",
         )
 
         response_text = response.get("message", {}).get("content", "")
