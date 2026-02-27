@@ -1,4 +1,4 @@
-"""Ollama LLM Engine — AI-powered triage using local Qwen3 model."""
+"""Ollama LLM Engine — AI-powered triage using local Qwen3 model (optimized)."""
 import json
 import os
 import re
@@ -11,51 +11,27 @@ logger = logging.getLogger(__name__)
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3:1.7b")
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 
-SYSTEM_PROMPT = """You are an expert customer complaint triage agent for an enterprise support system.
+SYSTEM_PROMPT = """You are a customer complaint triage agent. Analyze the message and return ONLY a JSON object:
+{"category":"Problem|Query|Request|Improvement|Praise|Spam","severity":"Sev-1|Sev-2|Sev-3","sentiment_score":-1.0 to 1.0,"sentiment":"negative|neutral|positive","routed_to":"department","confidence":0.0-1.0,"reason":"1 sentence"}
 
-Analyze the customer message and return a JSON object with these exact fields:
-- "category": one of "Problem", "Query", "Request", "Improvement", "Praise", "Spam"
-- "severity": one of "Sev-1" (critical/urgent), "Sev-2" (high), "Sev-3" (low/normal)
-- "sentiment_score": a float from -1.0 (very negative) to 1.0 (very positive)
-- "sentiment": one of "negative", "neutral", "positive"
-- "routed_to": the department or team this should be routed to
-- "confidence": a float from 0.0 to 1.0 indicating your confidence
-- "reason": a concise 1-2 sentence explanation of your classification
+Sev-1: fraud/hacking/safety/legal/urgent. Sev-2: billing/wrong item/delays/technical. Sev-3: queries/feedback/praise.
+Route: finance→Finance, shipping→Logistics, tech→Technical Support, fraud→Security & Compliance, HR→HR & Compliance, safety→Safety Dept, problems→Support Team, queries→Customer Support / FAQ, requests→Operations Team, suggestions→Product Team, praise→CX Analytics, spam→Ignore.
 
-Severity guidelines:
-- Sev-1: fraud, hacking, safety/health risks, legal threats, payment failures, urgent issues, highly negative sentiment
-- Sev-2: billing disputes, wrong items, delays, technical issues, moderately negative sentiment
-- Sev-3: general queries, feedback, suggestions, praise, neutral/positive sentiment
-
-Routing guidelines:
-- Financial issues (refund, billing, payment) → Finance Department
-- Shipping/delivery issues → Logistics Department
-- Technical issues (app, website, login) → Technical Support
-- Security issues (fraud, hacking) → Security & Compliance
-- Harassment/HR issues → HR & Compliance
-- Safety/health issues → Safety Department
-- General problems → Support Team
-- Queries/information requests → Customer Support / FAQ
-- Action requests (cancel, return, exchange) → Operations Team
-- Feature suggestions → Product Team
-- Positive feedback → CX Analytics
-- Spam → Ignore
-
-IMPORTANT: Return ONLY valid JSON. No markdown fences, no thinking, no explanation outside the JSON."""
+Output ONLY JSON, nothing else."""
 
 
 def _build_prompt(text: str, policies: Optional[list] = None) -> str:
-    """Build the analysis prompt with optional policy rules."""
-    prompt = f'Analyze this customer message:\n\n"{text}"'
+    """Build a concise analysis prompt."""
+    prompt = f'/no_think\nClassify: "{text}"'
 
     if policies:
-        rules_text = "\n".join(
-            f"- IF {p.get('rule_condition', '')} THEN {p.get('rule_action', '')} (priority: {p.get('priority', 1)})"
-            for p in policies
+        rules = "; ".join(
+            f"IF {p.get('rule_condition', '')} THEN {p.get('rule_action', '')}"
+            for p in policies[:5]  # limit to top 5 policies for speed
         )
-        prompt += f"\n\nActive policy rules to consider (apply the highest-priority matching rule):\n{rules_text}"
+        prompt += f"\nRules: {rules}"
 
-    prompt += "\n\nReturn your analysis as a JSON object. Output ONLY the JSON, nothing else."
+    prompt += "\nJSON:"
     return prompt
 
 
@@ -64,15 +40,13 @@ def _parse_llm_response(response_text: str) -> Optional[dict]:
     cleaned = response_text.strip()
 
     # Strip markdown fences
-    if cleaned.startswith("```"):
-        lines = cleaned.split("\n")
-        lines = [l for l in lines if not l.strip().startswith("```")]
-        cleaned = "\n".join(lines).strip()
+    if "```" in cleaned:
+        cleaned = re.sub(r'```\w*\n?', '', cleaned).strip()
 
-    # Strip <think>...</think> blocks (Qwen3 thinking)
+    # Strip <think>...</think> blocks
     cleaned = re.sub(r'<think>.*?</think>', '', cleaned, flags=re.DOTALL).strip()
 
-    # Try to find JSON object in the text
+    # Extract JSON object
     json_match = re.search(r'\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}', cleaned, re.DOTALL)
     if json_match:
         cleaned = json_match.group()
@@ -80,7 +54,7 @@ def _parse_llm_response(response_text: str) -> Optional[dict]:
     try:
         data = json.loads(cleaned)
     except json.JSONDecodeError:
-        logger.warning("LLM returned invalid JSON: %s", response_text[:300])
+        logger.warning("LLM returned invalid JSON: %s", response_text[:200])
         return None
 
     required = ["category", "severity", "sentiment_score", "routed_to", "confidence", "reason"]
@@ -107,10 +81,26 @@ def _parse_llm_response(response_text: str) -> Optional[dict]:
     return data
 
 
+def warmup_model() -> None:
+    """Pre-load the model into Ollama's memory for faster first inference."""
+    try:
+        import ollama
+        ollama.chat(
+            model=OLLAMA_MODEL,
+            messages=[{"role": "user", "content": "hi"}],
+            options={"num_predict": 1},
+            keep_alive="10m",
+        )
+        logger.info("Ollama model %s warmed up", OLLAMA_MODEL)
+    except Exception as e:
+        logger.warning("Model warmup failed: %s", str(e))
+
+
 def llm_analysis(text: str, policies: Optional[list] = None) -> Optional[dict]:
     """
-    Run LLM analysis on customer text using local Ollama (Qwen3).
-    Returns structured dict or None if LLM fails (caller falls back to keyword engine).
+    Run LLM analysis using local Ollama (Qwen3).
+    Optimized: disabled thinking, compact prompt, model kept warm.
+    Returns structured dict or None on failure.
     """
     try:
         import ollama
@@ -123,7 +113,12 @@ def llm_analysis(text: str, policies: Optional[list] = None) -> Optional[dict]:
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": prompt},
             ],
-            options={"temperature": 0.1, "num_predict": 500},
+            options={
+                "temperature": 0.1,
+                "num_predict": 250,    # reduced — JSON is compact
+                "num_ctx": 1024,       # smaller context window for speed
+            },
+            keep_alive="10m",          # keep model loaded for 10 min
         )
 
         response_text = response.get("message", {}).get("content", "")

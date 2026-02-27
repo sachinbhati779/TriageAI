@@ -10,9 +10,15 @@ from app.routers import tickets, policies, dashboard, auth_router, audit
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Initialize database and seed demo data on startup."""
+    """Initialize database, seed demo data, and warm up LLM on startup."""
     await init_db()
     await seed_database()
+    # Pre-load the Ollama model into memory for faster first inference
+    try:
+        from app.llm_engine import warmup_model
+        warmup_model()
+    except Exception:
+        pass  # Ollama may not be running; keyword engine will handle it
     yield
 
 
